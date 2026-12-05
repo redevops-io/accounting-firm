@@ -19,7 +19,7 @@ ARG PYTHON_IMAGE=python:3.12-slim@sha256:aa943ce411423c7582288f18707ff66eddcbaeb
 FROM ${PYTHON_IMAGE} AS venv
 # The kernel pin: keep in step with pyproject.toml [kernel]/[runtime] and accounting_firm/console/Dockerfile.runtime
 # (tests/test_aks_image.py checks that they agree).
-ARG AGENTIC_OS_REF=v0.3.38
+ARG AGENTIC_OS_REF=v0.7.0
 RUN apt-get update && apt-get install -y --no-install-recommends git \
  && rm -rf /var/lib/apt/lists/* \
  && python -m venv /opt/venv
