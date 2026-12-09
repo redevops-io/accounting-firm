@@ -45,7 +45,64 @@ env:
   PLATFORM: linux/amd64
 
 jobs:
+  qualify:
+    # QUALIFICATION of the exact commit, before the publishing job (and its packages/id-token permissions) exists in this run. Read-only token.
+    # Only a run that would publish (a pushed version tag, or a manual run with publish=true on main) is asked to qualify; a build-only run
+    # publishes nothing and passes through. The commit this run is at (github.sha) must be contained in main and carry `success` for the test and
+    # secret-scan checks. The build job then asserts it checked out exactly that commit; anything else stops the run here.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: read
+    outputs:
+      publish: ${{ steps.q.outputs.publish }}
+      sha: ${{ steps.q.outputs.sha }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      EVENT: ${{ github.event_name }}
+      IN_PUBLISH: ${{ inputs.publish }}
+      REF: ${{ github.ref }}
+      REQUIRED_CHECKS: |
+        pytest
+        gitleaks
+    steps:
+      - name: Qualify the commit (publishing runs only)
+        id: q
+        run: |
+          set -euo pipefail
+          publish=false
+          if [ "$EVENT" = "push" ]; then
+            publish=true
+          elif [ "$IN_PUBLISH" = "true" ]; then
+            publish=true
+            [ "$REF" = "refs/heads/main" ] || { echo "::error::publish=true must run on main; this run is on $REF"; exit 1; }
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          if [ "$publish" != "true" ]; then echo "build only: nothing is published, so nothing to qualify"; exit 0; fi
+          API="repos/${GITHUB_REPOSITORY}"
+          SHA="$GITHUB_SHA"
+          printf '%s\n' "$SHA" | grep -Eqx '[0-9a-f]{40}' || { echo "::error::not a commit SHA: $SHA"; exit 1; }
+          status="$(gh api "$API/compare/${SHA}...main" --jq .status)"
+          case "$status" in ahead|identical) ;; *) echo "::error::$SHA is not contained in main (compare: $status): only reviewed, merged commits are published"; exit 1;; esac
+          bad=0
+          {
+            echo "### Qualification of ${SHA}"
+            echo "| required check | conclusion on this commit |"
+            echo "| --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          while IFS= read -r check; do
+            [ -n "$check" ] || continue
+            # every run of that name on this exact commit (the latest of each check suite): all must have succeeded, and there must be one
+            got="$(gh api -X GET "$API/commits/$SHA/check-runs" -f check_name="$check" -F per_page=100 --jq '[.check_runs[] | (.conclusion // "pending")] | if length == 0 then "missing" else (unique | join(",")) end')"
+            echo "| $check | $got |" >> "$GITHUB_STEP_SUMMARY"
+            [ "$got" = success ] || { echo "::error::required check '$check' is '$got' on $SHA, not success"; bad=1; }
+          done <<< "$REQUIRED_CHECKS"
+          [ "$bad" = 0 ] || { echo "::error::$SHA is not qualified: nothing is built, pushed or signed"; exit 1; }
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: qualify
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -77,6 +134,15 @@ jobs:
           { echo "PUBLISH=$publish"; echo "VERSION=$version"; } >> "$GITHUB_ENV"
           echo "publish=$publish version=${version:-<none>}"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: A publishing run builds exactly the commit that was qualified
+        if: env.PUBLISH == 'true'
+        env:
+          QUALIFIED_PUBLISH: ${{ needs.qualify.outputs.publish }}
+          QUALIFIED_SHA: ${{ needs.qualify.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [ "$QUALIFIED_PUBLISH" = "true" ] || { echo "::error::this run publishes but qualify did not qualify it"; exit 1; }
+          [ "$(git rev-parse HEAD)" = "$QUALIFIED_SHA" ] || { echo "::error::checked out $(git rev-parse HEAD), qualified $QUALIFIED_SHA"; exit 1; }
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
@@ -188,6 +254,19 @@ jobs:
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: cosign attest --yes --type spdxjson --predicate sbom.spdx.json "$REGISTRY/$IMAGE_NAME@$DIGEST"
+      - name: Post-condition - the version tag is the digest that was built, signed for this workflow and commit
+        if: env.PUBLISH == 'true'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          pushed="$(docker buildx imagetools inspect "$REGISTRY/$IMAGE_NAME:$VERSION" --format '{{.Manifest.Digest}}')"
+          [ "$pushed" = "$DIGEST" ] || { echo "::error::$REGISTRY/$IMAGE_NAME:$VERSION is $pushed but this run built and signed $DIGEST"; exit 1; }
+          cosign verify "$REGISTRY/$IMAGE_NAME@$DIGEST" \
+            --certificate-identity "https://github.com/${GITHUB_WORKFLOW_REF}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-github-workflow-sha "$GITHUB_SHA" \
+            --certificate-github-workflow-repository "$GITHUB_REPOSITORY" >/dev/null
       - name: Verify signature and attestation as the cluster will
         if: env.PUBLISH == 'true'
         env:
